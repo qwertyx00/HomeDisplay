@@ -1,0 +1,190 @@
+// Waste collection: the next pickups from a waste calendar (Waste Collection Schedule, an ICS calendar
+// named Abfall/Müll/Waste …) or sensors that count the days. A chip on Home the day before and on the day,
+// a popup with the next two weeks.
+import { h, icon, startOfDay, addDays, entityName } from "./util.js";
+import { hideMatcher } from "./model.js";
+import { openSheet } from "./dialogs.js";
+import { t } from "./i18n.js";
+
+const WASTE = /abfall|m(ü|ue)ll|waste|trash|garbage|recycl|tonne|\bbin\b|bins|afval|d(é|e)chet|poubelle|basura|residuos|rifiuti|odpad|sopor|avfall/i;
+
+/**
+ * The calendars and day-count sensors that tell about pickups. `hide` are HausPanel's hide rules
+ * (Settings → Hide): what they hide, or what is hidden in Home Assistant, doesn't count.
+ */
+export function wasteSources(hass, hide) {
+  const name = (id) => `${id} ${hass.states[id]?.attributes.friendly_name || ""}`;
+  const plat = (id) => hass.entities?.[id]?.platform;
+  const hidden = hideMatcher(hass, hide);
+  const shown = (id) => !hass.entities?.[id]?.hidden && !hidden(id);
+  const calendars = Object.keys(hass.states).filter((id) => id.startsWith("calendar.") && (plat(id) === "waste_collection_schedule" || WASTE.test(name(id))) && shown(id));
+  const sensors = Object.keys(hass.states).filter((id) => id.startsWith("sensor.") && hass.states[id].attributes.daysTo != null
+    && (plat(id) === "waste_collection_schedule" || WASTE.test(name(id))) && shown(id));
+  return { calendars, sensors };
+}
+
+// Words in front of a sensor's name that only say "waste" ("Waste Collection Schedule Biomüll", "Müll Papier").
+const FILLER_WORDS = "(waste )?collection schedule|abfall(kalender)?|m(ü|ue)ll(abfuhr)?|waste|trash|garbage|afval";
+const FILLER = new RegExp(`^(${FILLER_WORDS})\\b[\\s:·-]+`, "i");
+const ONLY_FILLER = new RegExp(`^(${FILLER_WORDS})$`, "i");
+
+/** What a day-count sensor is about: its name without the device name and without filler words in front. */
+export function sensorWhat(hass, id) {
+  const name = entityName(hass, id) || "";
+  const rest = name.replace(FILLER, "").trim();
+  return rest && !ONLY_FILLER.test(rest) ? rest.charAt(0).toUpperCase() + rest.slice(1) : name;
+}
+
+/** A sensor's kinds for its next pickup: `types` (only for the format "generic") narrowed down by `upcoming`. */
+function sensorTypes(hass, id, nextDay) {
+  const a = hass.states[id].attributes;
+  if (!Array.isArray(a.types) || !a.types.length) return [sensorWhat(hass, id)];
+  if (Array.isArray(a.upcoming)) {
+    const that = a.upcoming.filter((c) => c?.date === dayKey(nextDay) && c.type).map((c) => c.type);
+    if (that.length) return [...new Set(that)];
+  }
+  return a.types;
+}
+
+/** Colour and icon by kind of bin, from the words in the event (German and English, a few others). */
+export function wasteKind(text) {
+  const s = String(text || "").toLowerCase();
+  if (/gelb|yellow|plastic|plastik|verpack|packag|wertstoff|pmd|lvp/.test(s)) return { kind: "yellow", color: "#f6c945" };
+  if (/papier|paper|pappe|cardboard|karton|blau|blue/.test(s)) return { kind: "paper", color: "#4ea5f5" };
+  if (/bio|organic|garden|gr(ü|ue)n|braun|brown|kompost|compost|food|gft/.test(s)) return { kind: "bio", color: "#a2763f" };
+  if (/glas|glass/.test(s)) return { kind: "glass", color: "#5cc879" };
+  if (/sperr|bulky|grobvuil|encombrant/.test(s)) return { kind: "bulky", color: "#a985f5" };
+  if (/rest|residual|grau|grey|gray|schwarz|black|general|household|haus/.test(s)) return { kind: "rest", color: "#8f9bab" };
+  return { kind: "other", color: "#6cc7b2" };
+}
+
+const dayKey = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+
+/** All-day events give a date ("2026-11-10"), others a date and time; both as a local day. */
+function eventDay(ev) {
+  const s = ev.start?.date || ev.start?.dateTime || ev.start;
+  if (!s) return null;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+    const [y, m, d] = s.split("-").map(Number);
+    return new Date(y, m - 1, d);
+  }
+  const d = new Date(s);
+  return Number.isNaN(d.getTime()) ? null : startOfDay(d);
+}
+
+/**
+ * Pickups in the next `days` days: [{ day: Date, key: "YYYY-MM-DD", what: "Gelbe Tonne", kind, color }], by day.
+ * `fetchEvents(calendarId, start, end)` is the calendar API (Home Assistant's REST call in the panel).
+ */
+export async function loadPickups(hass, fetchEvents, { days = 14, now = new Date(), hide } = {}) {
+  const { calendars, sensors } = wasteSources(hass, hide);
+  const start = startOfDay(now);
+  const end = addDays(start, days);
+  const out = [];
+  const seen = new Set();
+  const add = (day, what) => {
+    if (!day || day < start || day >= end) return;
+    const key = dayKey(day);
+    const label = String(what || "").trim() || t("waste");
+    if (seen.has(`${key}|${label.toLowerCase()}`)) return;
+    seen.add(`${key}|${label.toLowerCase()}`);
+    out.push({ day, key, what: label, ...wasteKind(label) });
+  };
+  for (const cal of calendars) {
+    try {
+      const evs = await fetchEvents(cal, start, end);
+      for (const ev of evs || []) add(eventDay(ev), ev.summary || ev.message);
+    } catch { /* that calendar can't be read: skip it */ }
+  }
+  for (const id of sensors) {
+    const a = hass.states[id].attributes;
+    const n = Number(a.daysTo);
+    if (!Number.isFinite(n)) continue;
+    const day = addDays(start, n);
+    for (const what of sensorTypes(hass, id, day)) add(day, what);
+  }
+  // The same pickup often comes twice, a little differently: from two calendars for the same town
+  // ("Biotonne" and "Biotonne in Townname"), or from a sensor and the calendar ("Collection Schedule
+  // Biomüll" and "Biomüll"). On one day, an entry that contains another one as whole words is that one.
+  const words = (p) => ` ${p.what.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean).join(" ")} `;
+  const kept = out.filter((p) => !out.some((o) => o !== p && o.key === p.key && words(o).length < words(p).length && words(p).includes(words(o))));
+  return kept.sort((x, y) => x.day - y.day || x.what.localeCompare(y.what));
+}
+
+/** "Today", "Tomorrow" or the weekday with date. */
+/**
+ * The pickups the chip still counts: today's and tomorrow's, but today's only until the time set
+ * under Settings -> Home -> Status chips. Waste calendars are nearly always all-day entries, so the
+ * date alone never says whether the lorry has already been; after that time the chip moves on to
+ * tomorrow's pickup, while the popup goes on listing today's (#99).
+ */
+/**
+ * Is today's pickup over and done with, going by the time set in the settings? Nonsense in the setting
+ * (empty, "25:00", a number) means no time is set, so nothing is ever hidden by mistake (#99).
+ */
+export function pickupDone(done, now = new Date()) {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(done ?? ""));
+  if (!m) return false;
+  const mins = Number(m[1]) * 60 + Number(m[2]);
+  if (!(mins >= 0 && mins <= 24 * 60)) return false;
+  return now.getHours() * 60 + now.getMinutes() >= mins;
+}
+
+export function chipPickups(list, done, now = new Date()) {
+  const today = new Date(new Date(now).toDateString());
+  const days = (p) => Math.round((p.day - today) / 86400e3);
+  const soon = (list || []).filter((p) => days(p) <= 1);
+  return pickupDone(done, now) ? soon.filter((p) => days(p) > 0) : soon;
+}
+
+/**
+ * What the chip shows when it is set to stay on Home: the next pickup, however far off, with today's
+ * dropped once the done time has passed. `chipPickups` keeps its own meaning — the day before and the
+ * day of — so the highlight and the edge still only come when it is nearly time (#108).
+ */
+export function nextPickups(list, done, now = new Date()) {
+  const today = new Date(new Date(now).toDateString());
+  const days = (p) => Math.round((p.day - today) / 86400e3);
+  const ahead = (list || []).filter((p) => days(p) >= 0);
+  return pickupDone(done, now) ? ahead.filter((p) => days(p) > 0) : ahead;
+}
+
+/** The three ways the waste chip can be marked (#101). Off is the default. */
+export const WASTE_MARKS = ["off", "edge", "blink"];
+
+/**
+ * How the chip is marked: "today", "tomorrow" or "" for nothing. It reads the pickups the chip
+ * already counts, so a pickup the done time has retired (#99) is no longer "today" here either.
+ */
+export function wasteMarkKind(pickups, now = new Date()) {
+  const first = (pickups || [])[0];
+  if (!first) return "";
+  const days = Math.round((first.day - new Date(new Date(now).toDateString())) / 86400e3);
+  return days <= 0 ? "today" : days === 1 ? "tomorrow" : "";
+}
+
+export function whenText(hass, day, now = new Date()) {
+  const d = Math.round((startOfDay(day) - startOfDay(now)) / 86400e3);
+  if (d === 0) return t("today");
+  if (d === 1) return t("tomorrow");
+  return day.toLocaleDateString(hass.locale?.language || "en", { weekday: "long", day: "numeric", month: "short" });
+}
+
+/** The popup: the next two weeks, one line per day with a coloured bin for each kind. */
+export function openWaste(ctx, pickups) {
+  const sheet = openSheet(ctx, { title: t("waste"), subtitle: t("waste_sub"), cls: "qsheet waste" });
+  if (!pickups.length) {
+    sheet.body.append(h("div", { class: "hp-qempty" }, t("waste_none")));
+    return;
+  }
+  const byDay = new Map();
+  for (const p of pickups) (byDay.get(p.key) || byDay.set(p.key, []).get(p.key)).push(p);
+  const list = h("div", { class: "hp-qlist hp-waste-list" });
+  for (const [, items] of byDay) {
+    const soon = Math.round((startOfDay(items[0].day) - startOfDay(new Date())) / 86400e3) <= 1;
+    list.append(h("div", { class: `hp-qrow hp-waste-row ${soon ? "soon" : ""}` },
+      h("div", { class: "hp-waste-bins" }, ...items.map((p) => h("span", { class: "bin", style: `--bin:${p.color}` }, icon("mdi:delete-variant")))),
+      h("div", { class: "hp-qrow-text" }, h("b", {}, items.map((p) => p.what).join(" · ")), h("small", {}, whenText(ctx.hass, items[0].day)))));
+  }
+  sheet.body.append(list);
+}
